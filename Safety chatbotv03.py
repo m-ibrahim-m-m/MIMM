@@ -354,7 +354,7 @@ def read_bundled_kb() -> bytes | None:
 with st.sidebar:
     st.header("⚙️ Settings · الإعدادات")
     uploaded = st.file_uploader(
-        "Upload a different Excel · ارفع ملف Excel تاني",
+        "Upload a different Excel · ارفع ملف اكسل اخر ",
         type=["xlsx"],
         help="Columns: question, answer, topic, video_url",
     )
