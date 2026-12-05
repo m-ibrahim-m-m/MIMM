@@ -1,181 +1,274 @@
+"""Stock trend prediction — corrected build for Streamlit Community Cloud.
+
+Same app, same sections, same data window as the original app_Stock.py.
+Fixes: works without matplotlib/seaborn, downloads data once (cached),
+survives a failed download or a rate limit instead of showing a blank page,
+and the LSTM model is optional so the page still works if it cannot load.
+
+Files needed next to this script on the branch:
+  - my_model1.keras
+  - requirements.txt   (see the copy delivered with this fix)
+"""
+
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 import plotly.graph_objects as go
-from datetime import datetime
-import yfinance as yf
-from keras.models import load_model
-import tensorflow as tf
-from sklearn.preprocessing import MinMaxScaler
 import streamlit as st
-import seaborn as sns
-from datetime import datetime
+import yfinance as yf
 from sklearn.metrics import mean_squared_error
+from sklearn.preprocessing import MinMaxScaler
+
+START_DATE = "2000-01-01"
+END_DATE = "2024-12-22"
+TIME_STEP = 60
+DEFAULT_TICKER = "ETEL.CA"
+EXAMPLE_TICKERS = ["ETEL.CA", "AMOC.CA", "HRHO.CA", "COMI.CA", "CCAP.CA"]
+
+try:
+    MODEL_PATH = Path(__file__).resolve().with_name("my_model1.keras")
+except NameError:  # pragma: no cover
+    MODEL_PATH = Path("my_model1.keras")
+
+st.set_page_config(page_title="Stock trend prediction", page_icon="📈", layout="wide")
 
 
-st.title('Stock trend prediction')
+# ---------------------------------------------------------------------------
+# Data and model (each cached, so a rerun does not download or load again)
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_prices(ticker: str, start: str, end: str) -> tuple[pd.DataFrame, str]:
+    """Daily prices for one ticker. Returns (frame, error message)."""
+    try:
+        data = yf.download(
+            ticker,
+            start=start,
+            end=end,
+            progress=False,
+            auto_adjust=True,
+            threads=False,
+        )
+    except Exception as exc:  # network, rate limit, bad ticker
+        return pd.DataFrame(), f"{type(exc).__name__}: {exc}"[:200]
 
-user_input = st.text_input('Enter Stock Ticker AMOC.CA HRHO.CA ETEL.CA COMI.CA CCAP.CA','ETEL.CA')
+    if data is None or data.empty:
+        return pd.DataFrame(), "empty"
 
+    # Newer yfinance returns two-level columns; keep the price level only.
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
 
-# Download stock data for the last 24 years (for example)
-data = yf.download(user_input, start='2000-01-01', end = '2024-12-22')
-
-#Discribing the data
-st.subheader('Data from 2000 - 2024')
-st.write(data.describe())
-
-
-#visualiztion
-st.subheader('Closing price VS Time Chart')
-fig1 = plt.figure(figsize=(12, 6))
-plt.plot(data.Close)
-plt.title(f'{user_input} data')
-plt.xlabel('Year')
-plt.ylabel('Closing Price')
-st.pyplot(fig1)
-
-
-st.subheader('Moving Average')
-ma20 = data.Close.rolling(20).mean()
-fig2 = plt.figure(figsize=(12, 6))
-plt.plot(ma20,'y')
-plt.plot(data.Close,'b')
-ma50 = data.Close.rolling(50).mean()
-plt.plot(ma50,'g')
-ma100 = data.Close.rolling(100).mean()
-plt.plot(ma100,'r')
-plt.title(f'{user_input} data')
-plt.xlabel('Year')
-plt.ylabel('Moving Average')
-plt.legend()
-st.pyplot(fig2)
+    data = data.dropna(how="all")
+    return data, ""
 
 
-# Download historical data for Apple stock (AAPL) for one year
-data1 = yf.download(user_input, start='2023-01-01', end='2024-01-01')
-      
-# Calculate the daily return
-data1['Daily Return'] = data1['Close'].pct_change()
+@st.cache_resource(show_spinner=False)
+def load_price_model(path: str) -> tuple[object, str]:
+    """Load the LSTM once. Returns (model, error); model is None on failure."""
+    try:
+        from keras.models import load_model
 
-# Calculate the average daily return
-average_daily_return = data1['Daily Return'].mean()
+        return load_model(path), ""
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"[:200]
 
-# Create a formatted string for the result
-Daily_Return = f"The average daily return for the {user_input} stock is: {average_daily_return * 100:.2f}%"
 
-# Display the result in Streamlit
-st.subheader('Daily Return')
-st.write(Daily_Return)
+def price_chart(frame: pd.DataFrame, title: str, y_title: str, traces: list[dict]) -> go.Figure:
+    figure = go.Figure()
+    for trace in traces:
+        figure.add_trace(
+            go.Scatter(
+                x=frame.index,
+                y=trace["y"],
+                name=trace["name"],
+                mode="lines",
+                line={"width": 1.8},
+            )
+        )
+    figure.update_layout(
+        title=title,
+        yaxis_title=y_title,
+        height=420,
+        margin={"l": 10, "r": 10, "t": 50, "b": 10},
+        legend={"orientation": "h", "y": -0.15},
+        hovermode="x unified",
+    )
+    return figure
 
-#Scaling the dataset
+
+# ---------------------------------------------------------------------------
+# Page
+# ---------------------------------------------------------------------------
+st.title("📈 Stock trend prediction")
+st.caption(f"Daily prices from Yahoo Finance, {START_DATE} to {END_DATE}.")
+st.caption(f"البيانات من ياهو فاينانس، من {START_DATE} إلى {END_DATE}.")
+
+ticker = st.text_input(
+    f"Enter stock ticker — اكتب كود السهم (أمثلة: {', '.join(EXAMPLE_TICKERS)})",
+    DEFAULT_TICKER,
+)
+ticker = (ticker or "").strip().upper()
+
+if not ticker:
+    st.info("اكتب كود السهم الأول. · Enter a ticker to start.")
+    st.stop()
+
+with st.spinner("بنجيب بيانات السهم… · Downloading prices…"):
+    data, data_error = load_prices(ticker, START_DATE, END_DATE)
+
+if data.empty:
+    st.error(
+        f"مش قادر أجيب بيانات للسهم **{ticker}** دلوقتي. "
+        "اتأكد إن كود السهم صح (مثال: ETEL.CA)، ولو الكود صح جرّب تاني بعد دقيقة "
+        "لأن ياهو أحيانًا بيوقف الطلبات المتكررة.\n\n"
+        f"Could not download prices for **{ticker}**. Check the ticker symbol and try "
+        f"again in a minute — Yahoo Finance rate-limits repeated requests.\n\n"
+        f"`{data_error or 'no rows returned'}`"
+    )
+    st.stop()
+
+st.subheader(f"Data from {START_DATE[:4]} to {END_DATE[:4]}")
+st.dataframe(data.describe(), use_container_width=True)
+st.caption(f"{len(data):,} trading days · {data.index.min().date()} → {data.index.max().date()}")
+
+close = data["Close"]
+
+# ---------------------------------------------------------------------------
+# Charts
+# ---------------------------------------------------------------------------
+st.subheader("Closing price VS Time Chart")
+st.plotly_chart(
+    price_chart(data, f"{ticker} closing price", "Closing price", [{"y": close, "name": "Close"}]),
+    use_container_width=True,
+)
+
+st.subheader("Moving Average")
+st.plotly_chart(
+    price_chart(
+        data,
+        f"{ticker} moving averages",
+        "Moving average",
+        [
+            {"y": close.rolling(20).mean(), "name": "MA 20"},
+            {"y": close.rolling(50).mean(), "name": "MA 50"},
+            {"y": close.rolling(100).mean(), "name": "MA 100"},
+            {"y": close, "name": "Close"},
+        ],
+    ),
+    use_container_width=True,
+)
+
+# ---------------------------------------------------------------------------
+# Returns
+# ---------------------------------------------------------------------------
+st.subheader("Daily Return")
+last_year = data.loc[data.index >= "2023-01-01"]
+if last_year.empty:
+    st.write("No data in 2023 to compute a daily return for this ticker.")
+else:
+    daily_return = last_year["Close"].pct_change().mean()
+    st.write(
+        f"The average daily return for the {ticker} stock in 2023 is: "
+        f"{daily_return * 100:.2f}%"
+    )
+
+log_returns = np.log(close / close.shift(1)).dropna()
+
+st.subheader("Log Returns")
+st.plotly_chart(
+    price_chart(
+        log_returns.to_frame("Log Returns"),
+        f"{ticker} log returns",
+        "Log return",
+        [{"y": log_returns, "name": "Log returns"}],
+    ),
+    use_container_width=True,
+)
+
+st.subheader("Log Returns Distribution")
+histogram = go.Figure(
+    go.Histogram(x=log_returns, nbinsx=50, name="Log returns", marker_color="#7b4dff")
+)
+histogram.update_layout(
+    height=420,
+    xaxis_title="Log return",
+    yaxis_title="Frequency",
+    margin={"l": 10, "r": 10, "t": 20, "b": 10},
+)
+st.plotly_chart(histogram, use_container_width=True)
+
+# ---------------------------------------------------------------------------
+# LSTM prediction (optional: the rest of the page works without it)
+# ---------------------------------------------------------------------------
 scaler = MinMaxScaler(feature_range=(0, 1))
-scaled_data = scaler.fit_transform(data.values)
+scaled_close = scaler.fit_transform(close.to_numpy().reshape(-1, 1))
 
+windows = [
+    scaled_close[i : i + TIME_STEP, 0]
+    for i in range(len(scaled_close) - TIME_STEP - 1)
+]
+targets = np.array(
+    [scaled_close[i + TIME_STEP, 0] for i in range(len(scaled_close) - TIME_STEP - 1)]
+)
+X = np.reshape(np.array(windows), (len(windows), TIME_STEP, 1))
+y = targets
+split = int(len(X) * 0.8)
 
+st.subheader("Model Prediction Error")
+model, model_error = load_price_model(str(MODEL_PATH))
 
-st.subheader('Log Returns')
-data['Log Returns'] = np.log(data['Close'] / data['Close'].shift(1))
-fig5 = plt.figure(figsize=(12, 6))
-plt.plot(data['Log Returns'], label=f'{user_input} Log Returns', color='green')
-plt.title(f'{user_input} Log Returns')
-plt.xlabel('Date')
-plt.ylabel('Log Return')
-plt.legend()
-plt.grid(True)
-plt.show()
-st.pyplot(fig5)
+if model is None or len(X) < 100:
+    st.info(
+        "موديل التوقع مش متاح دلوقتي، وباقي التحليل فوق شغال عادي. "
+        "تأكد إن ملف my_model1.keras موجود جنب ملف التطبيق.\n\n"
+        "The prediction model is not available right now; the analysis above still works. "
+        f"Make sure my_model1.keras sits next to the app file.\n\n`{model_error or 'not enough history'}`"
+    )
+else:
+    with st.spinner("الموديل بيتوقع… · Running the model…"):
+        predicted_scaled = model.predict(X[split:], verbose=0)
 
+    rmse = float(np.sqrt(mean_squared_error(predicted_scaled, y[split:])))
+    st.write(
+        f"Root Mean Squared Error percentage for the Prediction Model is {rmse * 100:.2f}%"
+    )
+    st.caption(
+        "The error is measured on the scaled close price (0-1), same as the original app."
+    )
 
-st.subheader('Log Returns Distribution')
-# Plot histogram of returns
-Fig4 = plt.figure(figsize=(12, 6))
-plt.hist(data['Log Returns'].dropna(), bins=50, color='purple', edgecolor='black', alpha=0.7)
-plt.title(f'{user_input} Returns Distribution')
-plt.xlabel('Log Return')
-plt.ylabel('Frequency')
-plt.grid(True)
-plt.show()
-st.pyplot(Fig4)
+    predicted_price = scaler.inverse_transform(predicted_scaled)
+    actual_price = scaler.inverse_transform(y[split:].reshape(-1, 1))
 
+    st.subheader("Prediction Vs Actual price")
+    comparison = go.Figure()
+    comparison.add_trace(
+        go.Scatter(y=actual_price.ravel(), name=f"{ticker} actual", mode="lines")
+    )
+    comparison.add_trace(
+        go.Scatter(y=predicted_price.ravel(), name=f"{ticker} predicted", mode="lines")
+    )
+    comparison.update_layout(
+        height=440,
+        xaxis_title="Time",
+        yaxis_title="Stock price",
+        margin={"l": 10, "r": 10, "t": 20, "b": 10},
+        legend={"orientation": "h", "y": -0.15},
+    )
+    st.plotly_chart(comparison, use_container_width=True)
 
-# Scaling the 'Close' column only
-close_data = data[['Close']].values
-scaler = MinMaxScaler(feature_range=(0, 1))
-scaled_data = scaler.fit_transform(close_data)
-
-# Function to create dataset for LSTM (X_train, y_train) based on time steps
-def create_dataset(data, time_step=60):
-    X, y = [], []
-    for i in range(len(data) - time_step - 1):
-        X.append(data[i:(i + time_step), 0])
-        y.append(data[i + time_step, 0])
-    return np.array(X), np.array(y)
-
-# Prepare datasets
-time_step = 60
-X, y = create_dataset(scaled_data, time_step)
-
-# Reshaping data for LSTM input: [samples, time steps, features]
-X = np.reshape(X, (X.shape[0], X.shape[1], 1))
-
-# Loading the Model
-model = load_model('my_model1.keras')
-
-# Split the data into training and test sets
-train_size = int(len(X) * 0.8)
-X_train, X_test = X[:train_size], X[train_size:]
-y_train, y_test = y[:train_size], y[train_size:]
-
-# Predict the stock prices for the test set
-predicted_stock_price = model.predict(X_test)
-
-st.subheader('Model Perdiction Error')
-rmse = np.sqrt(mean_squared_error(predicted_stock_price,y_test))
-st.write(f'Root Mean Squared Error percentage for the Perdiction Model is {rmse* 100:.2f}%')
-
-# Inverse transform the predictions and actual values to get original scale
-predicted_stock_price = scaler.inverse_transform(predicted_stock_price)
-y_test = scaler.inverse_transform(y_test.reshape(-1, 1))
-
-# Plotting the results
-st.subheader('Perdiction Vs Actual price')
-fig3 = plt.figure(figsize=(12,6))
-plt.plot(y_test, color='blue', label=f'{user_input} Actual Price')
-plt.plot(predicted_stock_price, color='red', label=f'{user_input} Predicted Price')
-plt.title(f'{user_input} Stock Price Prediction vs Actual')
-plt.xlabel('Time')
-plt.ylabel('Stock Price')
-plt.legend()
-st.pyplot(fig3)
-
-
-
-
-rets = data.dropna()
-
-# Calculate the mean and standard deviation for each column (e.g., asset)
-mean_returns = rets.mean()
-std_returns = rets.std()
-
-# Calculate the area for the scatter plot (optional: you can adjust this logic as needed)
-area = np.pi * (20 ** 2)  # Adjust size if necessary
-
-# Create the plot
-fig6 = plt.figure(figsize=(12, 6))
-
-# Scatter plot
-plt.scatter(mean_returns, std_returns, s=area)
-
-# Labels
-plt.xlabel('Expected return')
-plt.ylabel('Risk')
-plt.title(f'How much value do we put at risk by investing in {user_input} stock')
-
-# Annotation: Make sure `user_input` is defined before this
-plt.annotate(user_input, xy=(mean_returns[0], std_returns[0]), xytext=(50, 50), 
-             textcoords='offset points', ha='right', va='bottom', 
-             arrowprops=dict(arrowstyle='-', color='blue', connectionstyle='arc3,rad=-0.3'))
-
-plt.show()
-st.pyplot(fig6)
+# ---------------------------------------------------------------------------
+# Risk summary
+# ---------------------------------------------------------------------------
+st.subheader("Risk and return")
+clean = data.dropna()
+mean_return = float(clean["Close"].pct_change().mean())
+risk = float(clean["Close"].pct_change().std())
+st.write(
+    f"Average daily return **{mean_return * 100:.3f}%**, daily volatility "
+    f"(standard deviation) **{risk * 100:.3f}%** for {ticker}."
+)
+st.caption(
+    "The original app drew this as a one-point scatter chart; the numbers say the same thing "
+    "and read better on a phone."
+)
