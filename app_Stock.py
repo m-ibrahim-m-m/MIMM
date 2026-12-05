@@ -14,8 +14,9 @@ Saved prices are read from either layout, whichever is present:
   - cached_prices.csv         (one tidy file: ticker,date,open,high,low,close,volume)
 
 Files needed next to this script on the branch:
-  - models/  (one <TICKER>_return.keras + <TICKER>_scaler.json per ticker,
-    plus model_report.csv)  and model_loader.py, both next to this script
+  - models/  (one <TICKER>_return.keras + <TICKER>_scaler.json per ticker)
+    next to this script. model_loader.py is no longer needed: the loader is
+    inside this file now, so nothing else has to match.
   - requirements.txt
   - one of the two saved-price layouts above
 """
@@ -359,26 +360,55 @@ st.subheader("Next-day prediction · توقع اليوم الجاي")
 MODELS_DIR = BASE_DIR / "models"
 close_values = close.to_numpy(dtype=float)
 
-try:
-    from model_loader import load_report, load_ticker_model, predict_next_close
+def _scaler_file(code: str):
+    """The scaler is a tiny json saved next to the model.
 
-    loader_error = ""
-except Exception as exc:  # model_loader.py missing or broken
-    load_report = load_ticker_model = predict_next_close = None
-    loader_error = f"{type(exc).__name__}: {exc}"
+    The right name is <CODE>_scaler.json, but the file can arrive as
+    <CODE>_scaler.json.txt or <CODE>_scaler.keras after a rename or a WhatsApp
+    transfer. The content is the same json under any of them.
+    """
+    direct = MODELS_DIR / f"{code}_scaler.json"
+    if direct.exists():
+        return direct
+    matches = sorted(MODELS_DIR.glob(f"{code}_scaler*"))
+    return matches[0] if matches else None
 
 
 @st.cache_resource(show_spinner=False)
-def ticker_model(name: str):
-    if load_ticker_model is None:
-        return None
+def ticker_model(code: str):
+    """Load models/<CODE>_return.keras plus the scaler it was trained with.
+
+    Returns ((model, data_min, data_max, meta), "") on success and
+    (None, reason) otherwise. Nothing is refitted here.
+    """
+    model_file = MODELS_DIR / f"{code}_return.keras"
+    scaler_file = _scaler_file(code)
+    if not model_file.exists():
+        return None, f"missing {model_file.name}"
+    if scaler_file is None:
+        return None, f"missing {code}_scaler.json next to {model_file.name}"
     try:
-        return load_ticker_model(name, str(MODELS_DIR))
-    except Exception:
-        return None
+        import keras
+
+        model = keras.models.load_model(str(model_file), compile=False)
+        meta = json.loads(scaler_file.read_text())
+        return (model, float(meta["data_min"]), float(meta["data_max"]), meta), ""
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
-loaded = ticker_model(ticker)
+def predict_next_close(model, data_min, data_max, closes, seq):
+    """Next close from the last `seq` closes, using the saved min/max."""
+    closes = np.asarray(closes, dtype=float).ravel()
+    returns = np.diff(closes) / closes[:-1]
+    window = returns[-seq:]
+    scaled = (window - data_min) / (data_max - data_min)
+    predicted_scaled = float(model.predict(scaled.reshape(1, seq, 1), verbose=0)[0, 0])
+    predicted_return = predicted_scaled * (data_max - data_min) + data_min
+    return closes[-1] * (1.0 + predicted_return), predicted_return
+
+
+loaded, load_error = ticker_model(ticker)
 
 if loaded is None:
     st.info(
@@ -388,7 +418,7 @@ if loaded is None:
         "No trained model for this ticker yet; everything above still works. "
         "The app looked for models/<TICKER>_return.keras and "
         "models/<TICKER>_scaler.json next to the app file. "
-        f"{loader_error}"
+        f"{load_error}"
     )
 else:
     model, data_min, data_max, meta = loaded
