@@ -1,0 +1,10 @@
+{
+  "ticker": "HRHO.CA",
+  "feature": "daily_return",
+  "seq": 60,
+  "data_min": -0.2511916384310573,
+  "data_max": 0.24195885250651972,
+  "trained_through": "2024-12-19",
+  "train_samples": 4489,
+  "test_samples": 1123
+}

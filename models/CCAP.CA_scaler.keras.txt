@@ -1,0 +1,10 @@
+{
+  "ticker": "CCAP.CA",
+  "feature": "daily_return",
+  "seq": 60,
+  "data_min": -0.1840133222314737,
+  "data_max": 0.13658536585365866,
+  "trained_through": "2024-12-19",
+  "train_samples": 2934,
+  "test_samples": 734
+}

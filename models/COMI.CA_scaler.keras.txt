@@ -1,0 +1,10 @@
+{
+  "ticker": "COMI.CA",
+  "feature": "daily_return",
+  "seq": 60,
+  "data_min": -0.19384429692214844,
+  "data_max": 0.21584956346541295,
+  "trained_through": "2024-12-19",
+  "train_samples": 4808,
+  "test_samples": 1202
+}

@@ -1,0 +1,10 @@
+{
+  "ticker": "ETEL.CA",
+  "feature": "daily_return",
+  "seq": 60,
+  "data_min": -0.1935483870967742,
+  "data_max": 0.2098039215686275,
+  "trained_through": "2024-12-19",
+  "train_samples": 3753,
+  "test_samples": 939
+}

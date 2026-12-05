@@ -1,0 +1,10 @@
+{
+  "ticker": "AMOC.CA",
+  "feature": "daily_return",
+  "seq": 60,
+  "data_min": -0.9374280670785525,
+  "data_max": 13.678827766693441,
+  "trained_through": "2024-12-19",
+  "train_samples": 3632,
+  "test_samples": 909
+}
