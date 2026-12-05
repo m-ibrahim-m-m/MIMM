@@ -1,0 +1,7 @@
+streamlit
+pandas
+numpy
+plotly
+yfinance==0.2.54
+scikit-learn
+tensorflow-cpu==2.20.0
