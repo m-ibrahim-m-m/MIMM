@@ -355,7 +355,7 @@ st.plotly_chart(histogram, use_container_width=True)
 # Nothing is refitted here: the model must see exactly the scale it learned on.
 # The section degrades gracefully when models/ is missing.
 # ---------------------------------------------------------------------------
-st.subheader("Next-day prediction · توقع اليوم الجاي")
+st.subheader("Next-day prediction توقع اليوم القادم")
 
 MODELS_DIR = BASE_DIR / "models"
 close_values = close.to_numpy(dtype=float)
