@@ -1,15 +1,28 @@
 """Stock trend prediction — corrected build for Streamlit Community Cloud.
 
 Same app, same sections, same data window as the original app_Stock.py.
-Fixes: works without matplotlib/seaborn, downloads data once (cached),
-survives a failed download or a rate limit instead of showing a blank page,
-and the LSTM model is optional so the page still works if it cannot load.
+
+Data path (in order):
+  1. yfinance, twice, with a short pause between attempts.
+  2. Yahoo's own chart endpoint, in case yfinance is throttled.
+  3. A CSV committed under data_cache/<TICKER>.csv, used only when both live
+     attempts fail. The page says clearly that it is showing saved data and
+     which date that data ends.
+
+Saved prices are read from either layout, whichever is present:
+  - data_cache/<TICKER>.csv   (one file per symbol), or
+  - cached_prices.csv         (one tidy file: ticker,date,open,high,low,close,volume)
 
 Files needed next to this script on the branch:
   - my_model1.keras
-  - requirements.txt   (see the copy delivered with this fix)
+  - requirements.txt
+  - one of the two saved-price layouts above
 """
 
+import json
+import time
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -25,42 +38,151 @@ END_DATE = "2024-12-22"
 TIME_STEP = 60
 DEFAULT_TICKER = "ETEL.CA"
 EXAMPLE_TICKERS = ["ETEL.CA", "AMOC.CA", "HRHO.CA", "COMI.CA", "CCAP.CA"]
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
 
 try:
-    MODEL_PATH = Path(__file__).resolve().with_name("my_model1.keras")
+    BASE_DIR = Path(__file__).resolve().parent
 except NameError:  # pragma: no cover
-    MODEL_PATH = Path("my_model1.keras")
+    BASE_DIR = Path(".")
+
+MODEL_PATH = BASE_DIR / "my_model1.keras"
+DATA_DIR = BASE_DIR / "data_cache"
+SINGLE_CACHE_FILE = BASE_DIR / "cached_prices.csv"
 
 st.set_page_config(page_title="Stock trend prediction", page_icon="📈", layout="wide")
 
 
 # ---------------------------------------------------------------------------
-# Data and model (each cached, so a rerun does not download or load again)
+# Data: live first, committed CSV as the last resort
 # ---------------------------------------------------------------------------
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_prices(ticker: str, start: str, end: str) -> tuple[pd.DataFrame, str]:
-    """Daily prices for one ticker. Returns (frame, error message)."""
-    try:
-        data = yf.download(
-            ticker,
-            start=start,
-            end=end,
-            progress=False,
-            auto_adjust=True,
-            threads=False,
-        )
-    except Exception as exc:  # network, rate limit, bad ticker
-        return pd.DataFrame(), f"{type(exc).__name__}: {exc}"[:200]
-
+def _clean_columns(data: pd.DataFrame) -> pd.DataFrame:
     if data is None or data.empty:
-        return pd.DataFrame(), "empty"
-
-    # Newer yfinance returns two-level columns; keep the price level only.
+        return pd.DataFrame()
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = data.columns.get_level_values(0)
+    return data.dropna(how="all")
 
-    data = data.dropna(how="all")
-    return data, ""
+
+def _from_yfinance(ticker: str, start: str, end: str) -> pd.DataFrame:
+    data = yf.download(
+        ticker,
+        start=start,
+        end=end,
+        progress=False,
+        auto_adjust=True,
+        threads=False,
+    )
+    return _clean_columns(data)
+
+
+def _from_chart_api(ticker: str, start: str, end: str) -> pd.DataFrame:
+    """Yahoo's chart endpoint directly, no yfinance layer."""
+    period1 = int(datetime.strptime(start, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+    period2 = int(datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+        f"?period1={period1}&period2={period2}&interval=1d"
+    )
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read().decode())
+    result = payload["chart"]["result"][0]
+    quote = result["indicators"]["quote"][0]
+    index = pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_convert(
+        "Africa/Cairo"
+    )
+    frame = pd.DataFrame(
+        {
+            "Open": quote["open"],
+            "High": quote["high"],
+            "Low": quote["low"],
+            "Close": quote["close"],
+            "Volume": quote["volume"],
+        },
+        index=pd.DatetimeIndex(index.date, name="Date"),
+    )
+    return frame.dropna(subset=["Close"])
+
+
+@st.cache_data(show_spinner=False)
+def cached_tickers() -> list[str]:
+    """Symbols that have saved prices, from either layout."""
+    found: set[str] = set()
+    if DATA_DIR.is_dir():
+        found |= {path.stem.upper() for path in DATA_DIR.glob("*.csv")}
+    if SINGLE_CACHE_FILE.is_file():
+        try:
+            tidy = pd.read_csv(SINGLE_CACHE_FILE, usecols=["ticker"])
+            found |= set(tidy["ticker"].astype(str).str.upper().unique())
+        except Exception:
+            pass
+    return sorted(found)
+
+
+def _from_cache(ticker: str) -> pd.DataFrame:
+    """Saved prices for one symbol: per-symbol CSV first, then the tidy file."""
+    path = DATA_DIR / f"{ticker}.csv"
+    if path.is_file():
+        frame = pd.read_csv(path, index_col=0, parse_dates=True)
+        if not frame.empty:
+            return frame.dropna(how="all")
+
+    if SINGLE_CACHE_FILE.is_file():
+        try:
+            tidy = pd.read_csv(SINGLE_CACHE_FILE)
+            tidy = tidy[tidy["ticker"].astype(str).str.upper() == ticker]
+            if tidy.empty:
+                return pd.DataFrame()
+            tidy = tidy.drop(columns=["ticker"])
+            tidy["date"] = pd.to_datetime(tidy["date"])
+            tidy = tidy.set_index("date").sort_index()
+            tidy.columns = [str(column).capitalize() for column in tidy.columns]
+            return tidy.dropna(how="all")
+        except Exception:
+            return pd.DataFrame()
+
+    return pd.DataFrame()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_prices(ticker: str, start: str, end: str) -> dict:
+    """Try live twice, then Yahoo directly, then the committed CSV."""
+    problems: list[str] = []
+
+    for attempt in (1, 2):
+        try:
+            data = _from_yfinance(ticker, start, end)
+            if not data.empty:
+                return {"frame": data, "source": "live", "problems": []}
+            problems.append(f"yfinance attempt {attempt}: no rows")
+        except Exception as exc:
+            problems.append(f"yfinance attempt {attempt}: {type(exc).__name__}: {str(exc)[:120]}")
+        if attempt == 1:
+            time.sleep(2)
+
+    try:
+        data = _from_chart_api(ticker, start, end)
+        if not data.empty:
+            return {"frame": data, "source": "live", "problems": problems}
+        problems.append("chart api: no rows")
+    except Exception as exc:
+        problems.append(f"chart api: {type(exc).__name__}: {str(exc)[:120]}")
+
+    cached = _from_cache(ticker)
+    if not cached.empty:
+        return {
+            "frame": cached,
+            "source": "cache",
+            "problems": problems,
+            "cached_until": cached.index.max().date(),
+        }
+
+    return {"frame": pd.DataFrame(), "source": "none", "problems": problems}
 
 
 @st.cache_resource(show_spinner=False)
@@ -74,12 +196,12 @@ def load_price_model(path: str) -> tuple[object, str]:
         return None, f"{type(exc).__name__}: {exc}"[:200]
 
 
-def price_chart(frame: pd.DataFrame, title: str, y_title: str, traces: list[dict]) -> go.Figure:
+def price_chart(title: str, y_title: str, traces: list[dict]) -> go.Figure:
     figure = go.Figure()
     for trace in traces:
         figure.add_trace(
             go.Scatter(
-                x=frame.index,
+                x=trace.get("x"),
                 y=trace["y"],
                 name=trace["name"],
                 mode="lines",
@@ -104,9 +226,17 @@ st.title("📈 Stock trend prediction")
 st.caption(f"Daily prices from Yahoo Finance, {START_DATE} to {END_DATE}.")
 st.caption(f"البيانات من ياهو فاينانس، من {START_DATE} إلى {END_DATE}.")
 
+if "ticker_input" not in st.session_state:
+    st.session_state.ticker_input = DEFAULT_TICKER
+
+
+def pick_ticker(value: str) -> None:
+    st.session_state.ticker_input = value
+
+
 ticker = st.text_input(
     f"Enter stock ticker — اكتب كود السهم (أمثلة: {', '.join(EXAMPLE_TICKERS)})",
-    DEFAULT_TICKER,
+    key="ticker_input",
 )
 ticker = (ticker or "").strip().upper()
 
@@ -114,23 +244,44 @@ if not ticker:
     st.info("اكتب كود السهم الأول. · Enter a ticker to start.")
     st.stop()
 
-with st.spinner("بنجيب بيانات السهم… · Downloading prices…"):
-    data, data_error = load_prices(ticker, START_DATE, END_DATE)
+with st.spinner("بنجيب بيانات السهم… · Loading prices…"):
+    result = load_prices(ticker, START_DATE, END_DATE)
 
-if data.empty:
+data = result["frame"]
+source = result["source"]
+
+if source == "none":
     st.error(
-        f"مش قادر أجيب بيانات للسهم **{ticker}** دلوقتي. "
-        "اتأكد إن كود السهم صح (مثال: ETEL.CA)، ولو الكود صح جرّب تاني بعد دقيقة "
-        "لأن ياهو أحيانًا بيوقف الطلبات المتكررة.\n\n"
-        f"Could not download prices for **{ticker}**. Check the ticker symbol and try "
-        f"again in a minute — Yahoo Finance rate-limits repeated requests.\n\n"
-        f"`{data_error or 'no rows returned'}`"
+        f"مش قادر أجيب بيانات للسهم **{ticker}** دلوقتي، ومفيش نسخة محفوظة لكود السهم ده. "
+        "اتأكد من كود السهم، أو جرّب تاني بعد شوية.\n\n"
+        f"Could not load prices for **{ticker}** right now, and there is no saved copy for "
+        "that symbol. Check the symbol, or try again in a while."
     )
+    saved = cached_tickers()
+    if saved:
+        st.write("أكواد ليها بيانات محفوظة تقدر تجربها · Symbols with saved data:")
+        for symbol in saved:
+            st.button(symbol, key=f"pick-{symbol}", on_click=pick_ticker, args=(symbol,))
+    with st.expander("Technical details · تفاصيل تقنية"):
+        for problem in result["problems"]:
+            st.write(f"- {problem}")
     st.stop()
+
+if source == "cache":
+    st.warning(
+        f"⚠️ البيانات المعروضة **محفوظة** ومش أسعار لايف: آخر يوم فيها "
+        f"**{result['cached_until']}**. ياهو مش بيرد على السيرفر دلوقتي، "
+        "فالتطبيق بيعرض النسخة المحفوظة عشان الصفحة تفضل شغالة.\n\n"
+        f"⚠️ Showing **saved data**, not live prices. The saved series ends on "
+        f"**{result['cached_until']}** because Yahoo is not answering the server right now."
+    )
 
 st.subheader(f"Data from {START_DATE[:4]} to {END_DATE[:4]}")
 st.dataframe(data.describe(), use_container_width=True)
-st.caption(f"{len(data):,} trading days · {data.index.min().date()} → {data.index.max().date()}")
+st.caption(
+    f"{len(data):,} trading days · {data.index.min().date()} → {data.index.max().date()} · "
+    f"source: {'live' if source == 'live' else 'saved copy'}"
+)
 
 close = data["Close"]
 
@@ -139,14 +290,13 @@ close = data["Close"]
 # ---------------------------------------------------------------------------
 st.subheader("Closing price VS Time Chart")
 st.plotly_chart(
-    price_chart(data, f"{ticker} closing price", "Closing price", [{"y": close, "name": "Close"}]),
+    price_chart(f"{ticker} closing price", "Closing price", [{"y": close, "name": "Close"}]),
     use_container_width=True,
 )
 
 st.subheader("Moving Average")
 st.plotly_chart(
     price_chart(
-        data,
         f"{ticker} moving averages",
         "Moving average",
         [
@@ -178,10 +328,9 @@ log_returns = np.log(close / close.shift(1)).dropna()
 st.subheader("Log Returns")
 st.plotly_chart(
     price_chart(
-        log_returns.to_frame("Log Returns"),
         f"{ticker} log returns",
         "Log return",
-        [{"y": log_returns, "name": "Log returns"}],
+        [{"x": log_returns.index, "y": log_returns, "name": "Log returns"}],
     ),
     use_container_width=True,
 )
@@ -202,11 +351,10 @@ st.plotly_chart(histogram, use_container_width=True)
 # LSTM prediction (optional: the rest of the page works without it)
 # ---------------------------------------------------------------------------
 scaler = MinMaxScaler(feature_range=(0, 1))
-scaled_close = scaler.fit_transform(close.to_numpy().reshape(-1, 1))
+scaled_close = scaler.fit_transform(close.to_numpy(dtype=float).reshape(-1, 1))
 
 windows = [
-    scaled_close[i : i + TIME_STEP, 0]
-    for i in range(len(scaled_close) - TIME_STEP - 1)
+    scaled_close[i : i + TIME_STEP, 0] for i in range(len(scaled_close) - TIME_STEP - 1)
 ]
 targets = np.array(
     [scaled_close[i + TIME_STEP, 0] for i in range(len(scaled_close) - TIME_STEP - 1)]
