@@ -458,7 +458,7 @@ else:
             f"{next_return * 100:+.2f}%",
         )
         col_base.metric(
-            "Tomorrow = today · بكرة = النهاردة",
+            "Tomorrow = today · غداً = اليوم",
             f"{close_values[-1]:,.2f} EGP",
         )
 
