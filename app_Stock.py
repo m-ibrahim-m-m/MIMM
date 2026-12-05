@@ -14,7 +14,8 @@ Saved prices are read from either layout, whichever is present:
   - cached_prices.csv         (one tidy file: ticker,date,open,high,low,close,volume)
 
 Files needed next to this script on the branch:
-  - my_model1.keras
+  - models/  (one <TICKER>_return.keras + <TICKER>_scaler.json per ticker,
+    plus model_report.csv)  and model_loader.py, both next to this script
   - requirements.txt
   - one of the two saved-price layouts above
 """
@@ -348,62 +349,128 @@ histogram.update_layout(
 st.plotly_chart(histogram, use_container_width=True)
 
 # ---------------------------------------------------------------------------
-# LSTM prediction (optional: the rest of the page works without it)
+# Next-day prediction (per-ticker model trained on daily returns)
+# The model and the scaler it was trained with are loaded from models/.
+# Nothing is refitted here: the model must see exactly the scale it learned on.
+# The section degrades gracefully when models/ is missing.
 # ---------------------------------------------------------------------------
-scaler = MinMaxScaler(feature_range=(0, 1))
-scaled_close = scaler.fit_transform(close.to_numpy(dtype=float).reshape(-1, 1))
+st.subheader("Next-day prediction · توقع اليوم الجاي")
 
-windows = [
-    scaled_close[i : i + TIME_STEP, 0] for i in range(len(scaled_close) - TIME_STEP - 1)
-]
-targets = np.array(
-    [scaled_close[i + TIME_STEP, 0] for i in range(len(scaled_close) - TIME_STEP - 1)]
-)
-X = np.reshape(np.array(windows), (len(windows), TIME_STEP, 1))
-y = targets
-split = int(len(X) * 0.8)
+MODELS_DIR = BASE_DIR / "models"
+close_values = close.to_numpy(dtype=float)
 
-st.subheader("Model Prediction Error")
-model, model_error = load_price_model(str(MODEL_PATH))
+try:
+    from model_loader import load_report, load_ticker_model, predict_next_close
 
-if model is None or len(X) < 100:
+    loader_error = ""
+except Exception as exc:  # model_loader.py missing or broken
+    load_report = load_ticker_model = predict_next_close = None
+    loader_error = f"{type(exc).__name__}: {exc}"
+
+
+@st.cache_resource(show_spinner=False)
+def ticker_model(name: str):
+    if load_ticker_model is None:
+        return None
+    try:
+        return load_ticker_model(name, str(MODELS_DIR))
+    except Exception:
+        return None
+
+
+loaded = ticker_model(ticker)
+
+if loaded is None:
     st.info(
-        "موديل التوقع مش متاح دلوقتي، وباقي التحليل فوق شغال عادي. "
-        "تأكد إن ملف my_model1.keras موجود جنب ملف التطبيق.\n\n"
-        "The prediction model is not available right now; the analysis above still works. "
-        f"Make sure my_model1.keras sits next to the app file.\n\n`{model_error or 'not enough history'}`"
+        "موديل التوقع مش متاح للسهم ده، وباقي التحليل فوق شغال عادي. "
+        "التطبيق بيدوّر على models/<CODE>_return.keras و models/<CODE>_scaler.json "
+        "جنب ملف التطبيق.\n\n"
+        "No trained model for this ticker yet; everything above still works. "
+        "The app looked for models/<TICKER>_return.keras and "
+        "models/<TICKER>_scaler.json next to the app file. "
+        f"{loader_error}"
     )
 else:
-    with st.spinner("الموديل بيتوقع… · Running the model…"):
-        predicted_scaled = model.predict(X[split:], verbose=0)
+    model, data_min, data_max, meta = loaded
+    seq = int(meta.get("seq", TIME_STEP))
 
-    rmse = float(np.sqrt(mean_squared_error(predicted_scaled, y[split:])))
-    st.write(
-        f"Root Mean Squared Error percentage for the Prediction Model is {rmse * 100:.2f}%"
-    )
-    st.caption(
-        "The error is measured on the scaled close price (0-1), same as the original app."
-    )
+    # Honest check on the last 20% of the history, using the saved scaler only.
+    returns_all = np.diff(close_values) / close_values[:-1]
+    xs, bases, actuals = [], [], []
+    for i in range(seq, len(returns_all)):
+        xs.append(returns_all[i - seq : i])
+        bases.append(close_values[i])
+        actuals.append(close_values[i + 1])
 
-    predicted_price = scaler.inverse_transform(predicted_scaled)
-    actual_price = scaler.inverse_transform(y[split:].reshape(-1, 1))
+    X_all = np.asarray(xs)
+    if len(X_all) >= 100:
+        split = int(len(X_all) * 0.8)
+        X_test = (X_all[split:] - data_min) / (data_max - data_min)
+        with st.spinner("الموديل بيتوقع… · Running the model…"):
+            pred_return = model.predict(X_test.reshape(-1, seq, 1), verbose=0).ravel()
+        pred_return = pred_return * (data_max - data_min) + data_min
+        pred_price = np.asarray(bases[split:]) * (1.0 + pred_return)
+        actual_price = np.asarray(actuals[split:])
+        base_price = np.asarray(bases[split:])
 
-    st.subheader("Prediction Vs Actual price")
-    comparison = go.Figure()
-    comparison.add_trace(
-        go.Scatter(y=actual_price.ravel(), name=f"{ticker} actual", mode="lines")
-    )
-    comparison.add_trace(
-        go.Scatter(y=predicted_price.ravel(), name=f"{ticker} predicted", mode="lines")
-    )
-    comparison.update_layout(
-        height=440,
-        xaxis_title="Time",
-        yaxis_title="Stock price",
-        margin={"l": 10, "r": 10, "t": 20, "b": 10},
-        legend={"orientation": "h", "y": -0.15},
-    )
-    st.plotly_chart(comparison, use_container_width=True)
+        mape_model = float(np.mean(np.abs(pred_price - actual_price) / actual_price) * 100)
+        mape_base = float(np.mean(np.abs(base_price - actual_price) / actual_price) * 100)
+        rmse_model = float(np.sqrt(mean_squared_error(pred_price, actual_price)))
+        rmse_base = float(np.sqrt(mean_squared_error(base_price, actual_price)))
+
+        next_price, next_return = predict_next_close(
+            model, data_min, data_max, close_values, seq
+        )
+        col_model, col_base = st.columns(2)
+        col_model.metric(
+            "Predicted next close · توقع الإغلاق الجاي",
+            f"{next_price:,.2f} EGP",
+            f"{next_return * 100:+.2f}%",
+        )
+        col_base.metric(
+            "Tomorrow = today · بكرة = النهاردة",
+            f"{close_values[-1]:,.2f} EGP",
+        )
+
+        st.write(
+            f"Test window: the last **{len(actual_price):,} days**, never seen in training. "
+            f"Model error **{mape_model:.2f}%** vs **{mape_base:.2f}%** for the "
+            "tomorrow = today baseline "
+            f"(RMSE {rmse_model:.3f} vs {rmse_base:.3f} EGP)."
+        )
+        st.caption(
+            f"خطأ فترة الاختبار: الموديل {mape_model:.2f}٪ مقابل {mape_base:.2f}٪ للبيزلاين. "
+            "الموديل محفوظ ومتدرب على العائد اليومي، والـ scaler المحفوظ معاه هو المستخدم هنا، "
+            "مفيش أي fit جديد في التطبيق."
+        )
+        if mape_model >= mape_base:
+            st.caption(
+                "The model does not beat the baseline on this window. That is information, "
+                "not a bug: daily prices are close to noise, and tomorrow = today is hard to beat."
+            )
+
+        st.subheader("Prediction Vs Actual price (out of sample)")
+        comparison = go.Figure()
+        comparison.add_trace(
+            go.Scatter(y=actual_price, name=f"{ticker} actual", mode="lines")
+        )
+        comparison.add_trace(
+            go.Scatter(y=pred_price, name=f"{ticker} predicted", mode="lines")
+        )
+        comparison.add_trace(
+            go.Scatter(y=base_price, name="tomorrow = today", mode="lines",
+                       line={"dash": "dot"})
+        )
+        comparison.update_layout(
+            height=440,
+            xaxis_title="Time",
+            yaxis_title="Stock price",
+            margin={"l": 10, "r": 10, "t": 20, "b": 10},
+            legend={"orientation": "h", "y": -0.15},
+        )
+        st.plotly_chart(comparison, use_container_width=True)
+    else:
+        st.info("مفيش تاريخ كفاية لتقييم الموديل. · Not enough history to score the model.")
 
 # ---------------------------------------------------------------------------
 # Risk summary
